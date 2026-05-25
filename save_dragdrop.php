@@ -1,5 +1,6 @@
 <?php
 require __DIR__ . '/db.php';
+require __DIR__ . '/plc_control.php';
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     json_response(['ok' => false, 'error' => 'Invalid request method'], 405);
@@ -110,14 +111,14 @@ if ($action === 'toggle_appliance') {
         json_response(['ok' => false, 'error' => 'Appliance not found'], 404);
     }
 
-    $current = $rows[0]['status'];
-    $next = ($current === 'ON') ? 'OF' : 'ON';
+    $current = plc_normalize_appliance_status((string)$rows[0]['status']);
+    $next = $current === 'ON' ? 'OF' : 'ON';
 
-    $stmt = $conn->prepare('UPDATE PLCdeployment SET status = ? WHERE deployment_id = ?');
-    $stmt->bind_param('si', $next, $deployment_id);
-    $stmt->execute();
+    if (!plc_set_deployment_status($conn, $deployment_id, $next, true)) {
+        json_response(['ok' => false, 'error' => 'Appliance not found'], 404);
+    }
 
-    json_response(['ok' => true, 'status' => $next]);
+    json_response(['ok' => true, 'status' => plc_normalize_appliance_status($next)]);
 }
 
 if ($action === 'set_appliance_status') {
@@ -128,15 +129,28 @@ if ($action === 'set_appliance_status') {
     if ($deployment_id <= 0) {
         json_response(['ok' => false, 'error' => 'Invalid appliance'], 400);
     }
-    if ($status !== 'ON' && $status !== 'OFF') {
+    if ($status !== 'ON' && $status !== 'OFF' && $status !== 'OF') {
         json_response(['ok' => false, 'error' => 'Invalid status'], 400);
     }
 
-    $stmt = $conn->prepare('UPDATE PLCdeployment SET status = ? WHERE deployment_id = ?');
-    $stmt->bind_param('si', $status, $deployment_id);
-    $stmt->execute();
+    if (!plc_set_deployment_status($conn, $deployment_id, $status, true)) {
+        json_response(['ok' => false, 'error' => 'Appliance not found'], 404);
+    }
 
-    json_response(['ok' => true, 'status' => $status]);
+    $stored = plc_normalize_appliance_status($status);
+    json_response(['ok' => true, 'status' => $stored]);
+}
+
+if ($action === 'list_appliance_statuses') {
+    $plcIp = trim((string)($_POST['plc_ip'] ?? ''));
+    if ($plcIp === '' || !is_valid_ip($plcIp)) {
+        json_response(['ok' => false, 'error' => 'Invalid PLC IP'], 400);
+    }
+
+    json_response([
+        'ok' => true,
+        'statuses' => plc_list_appliance_statuses($conn, $plcIp),
+    ]);
 }
 
 if ($action === 'update_appliance_details') {

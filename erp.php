@@ -1,5 +1,6 @@
 <?php
 require __DIR__ . '/db.php';
+require __DIR__ . '/plc_control.php';
 
 function erp_h($value): string {
     return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
@@ -96,11 +97,184 @@ function erp_ensure_schema(mysqli $conn): void {
         reason VARCHAR(255) NOT NULL DEFAULT '',
         status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        approved_at DATETIME NULL,
+        resolved_at DATETIME NULL,
         CONSTRAINT fk_erp_notice_customer
             FOREIGN KEY (customer_id) REFERENCES erp_customers(customer_id)
             ON UPDATE CASCADE ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
+    $noticeColumns = erp_query_all($conn, "SHOW COLUMNS FROM erp_disconnection_notices LIKE 'approved_at'");
+    if (!$noticeColumns) {
+        $conn->query('ALTER TABLE erp_disconnection_notices ADD COLUMN approved_at DATETIME NULL AFTER created_at');
+    }
+    $noticeColumns = erp_query_all($conn, "SHOW COLUMNS FROM erp_disconnection_notices LIKE 'resolved_at'");
+    if (!$noticeColumns) {
+        $conn->query('ALTER TABLE erp_disconnection_notices ADD COLUMN resolved_at DATETIME NULL AFTER approved_at');
+    }
+
+    $conn->query("UPDATE erp_disconnection_notices SET status = 'APPROVED' WHERE status = 'SENT'");
+}
+
+function erp_auto_queue_disconnection_notices(mysqli $conn): void {
+    $candidates = erp_query_all($conn, "SELECT DISTINCT c.customer_id, MAX(DATEDIFF(CURDATE(), b.due_date)) AS max_overdue FROM erp_customers c JOIN erp_bills b ON b.customer_id = c.customer_id AND b.status = 'DISCONNECTED' JOIN erp_room_assignments ra ON ra.customer_id = c.customer_id AND ra.active = 1 WHERE UPPER(c.registration_status) = 'APPROVED' AND NOT EXISTS (SELECT 1 FROM erp_disconnection_notices dn WHERE dn.customer_id = c.customer_id AND dn.status IN ('PENDING', 'APPROVED')) GROUP BY c.customer_id");
+
+    foreach ($candidates as $row) {
+        $customerId = (int)$row['customer_id'];
+        $days = (int)($row['max_overdue'] ?? 0);
+        $reason = 'Auto-detected: account overdue ' . max(60, $days) . '+ days with unpaid bill.';
+        $stmt = $conn->prepare('INSERT INTO erp_disconnection_notices (customer_id, reason, status) VALUES (?, ?, "PENDING")');
+        $stmt->bind_param('is', $customerId, $reason);
+        $stmt->execute();
+    }
+}
+
+function erp_disconnection_notice_actions(array $notice): string {
+    $noticeId = (int)($notice['notice_id'] ?? 0);
+    $status = strtoupper(trim((string)($notice['status'] ?? '')));
+    if ($noticeId <= 0) {
+        return '<span class="badge gray">No notice</span>';
+    }
+
+    ob_start();
+    if ($status === 'PENDING') {
+        ?>
+        <form method="post" class="row-actions" onsubmit="return confirm('Approve this disconnection notice?');">
+            <input type="hidden" name="action" value="approve_disconnection_notice">
+            <input type="hidden" name="notice_id" value="<?= $noticeId ?>">
+            <button class="small-btn safe" type="submit">Approve</button>
+        </form>
+        <?php
+    } elseif ($status === 'APPROVED') {
+        ?>
+        <div class="row-actions">
+            <form method="post" onsubmit="return confirm('Disconnect power for this customer? All ON appliances in assigned rooms will be switched off.');">
+                <input type="hidden" name="action" value="execute_disconnection">
+                <input type="hidden" name="notice_id" value="<?= $noticeId ?>">
+                <button class="small-btn danger" type="submit">Disconnect</button>
+            </form>
+            <form method="post" onsubmit="return confirm('Keep this account connected?');">
+                <input type="hidden" name="action" value="dismiss_disconnection">
+                <input type="hidden" name="notice_id" value="<?= $noticeId ?>">
+                <button class="small-btn" type="submit">Keep Connected</button>
+            </form>
+        </div>
+        <?php
+    } elseif ($status === 'DISMISSED') {
+        echo '<span class="badge gray">Kept On</span>';
+    } else {
+        $canDisconnect = erp_notice_can_disconnect($notice);
+        $canReconnect = erp_notice_can_reconnect($notice);
+        if ($canDisconnect || $canReconnect) {
+            echo '<div class="row-actions">';
+            if ($canDisconnect) {
+                ?>
+                <form method="post" onsubmit="return confirm('Disconnect power for this customer?');">
+                    <input type="hidden" name="action" value="execute_disconnection">
+                    <input type="hidden" name="notice_id" value="<?= $noticeId ?>">
+                    <button class="small-btn danger" type="submit">Disconnect</button>
+                </form>
+                <?php
+            }
+            if ($canReconnect) {
+                ?>
+                <form method="post" onsubmit="return confirm('Reconnect power for this customer? Payment is cleared — power will not restore until you confirm.');">
+                    <input type="hidden" name="action" value="execute_reconnection">
+                    <input type="hidden" name="notice_id" value="<?= $noticeId ?>">
+                    <button class="small-btn safe" type="submit">Reconnect</button>
+                </form>
+                <?php
+            }
+            echo '</div>';
+        } elseif (in_array($status, ['DISCONNECTED', 'RECONNECTED'], true)) {
+            echo '<span class="badge disconnected">Power Off — awaiting payment</span>';
+        } else {
+            echo '<span class="badge gray">' . erp_h($status) . '</span>';
+        }
+    }
+
+    return (string)ob_get_clean();
+}
+
+function erp_customer_open_balance(mysqli $conn, int $customerId): float {
+    if ($customerId <= 0) {
+        return 0.0;
+    }
+
+    $stmt = $conn->prepare('SELECT COALESCE(SUM(GREATEST(amount_due - amount_paid, 0)), 0) AS open_amount FROM erp_bills WHERE customer_id = ? AND status <> "PAID"');
+    $stmt->bind_param('i', $customerId);
+    $stmt->execute();
+    $rows = db_fetch_all($stmt);
+
+    return (float)($rows[0]['open_amount'] ?? 0);
+}
+
+function erp_customer_is_fully_paid(mysqli $conn, int $customerId): bool {
+    return erp_customer_open_balance($conn, $customerId) <= 0.005;
+}
+
+function erp_notice_power_on(array $notice): bool {
+    return (int)($notice['power_on'] ?? 0) === 1;
+}
+
+function erp_notice_can_disconnect(array $notice): bool {
+    $status = strtoupper(trim((string)($notice['status'] ?? '')));
+    if ($status === 'APPROVED') {
+        return true;
+    }
+
+    return in_array($status, ['DISCONNECTED', 'RECONNECTED'], true) && erp_notice_power_on($notice);
+}
+
+function erp_notice_can_reconnect(array $notice): bool {
+    if ((float)($notice['open_amount'] ?? 0) > 0.005) {
+        return false;
+    }
+
+    $status = strtoupper(trim((string)($notice['status'] ?? '')));
+    if ($status !== 'DISCONNECTED') {
+        return false;
+    }
+
+    return !erp_notice_power_on($notice);
+}
+
+function erp_sync_notice_power_states(mysqli $conn): void {
+    $rows = erp_query_all($conn, "SELECT customer_id FROM erp_disconnection_notices WHERE status = 'RECONNECTED'");
+    foreach ($rows as $row) {
+        plc_sync_disconnection_notice_for_customer($conn, (int)$row['customer_id']);
+    }
+}
+
+function erp_notice_status_badge(array $notice): array {
+    $status = strtoupper(trim((string)($notice['status'] ?? '')));
+    if (in_array($status, ['DISCONNECTED', 'RECONNECTED'], true)) {
+        if (erp_notice_power_on($notice)) {
+            return ['label' => 'POWER ON', 'class' => 'approved'];
+        }
+
+        return ['label' => 'POWER OFF', 'class' => 'disconnected'];
+    }
+
+    if ($status === 'PENDING') {
+        return ['label' => 'PENDING', 'class' => 'pending'];
+    }
+    if ($status === 'APPROVED') {
+        return ['label' => 'APPROVED', 'class' => 'approved'];
+    }
+    if ($status === 'DISMISSED') {
+        return ['label' => 'DISMISSED', 'class' => 'gray'];
+    }
+
+    return ['label' => $status, 'class' => 'gray'];
+}
+
+function erp_reconnect_customer_power(mysqli $conn, int $customerId): int {
+    return plc_set_customer_power($conn, $customerId, true);
+}
+
+function erp_disconnect_customer_power(mysqli $conn, int $customerId): int {
+    return plc_set_customer_power($conn, $customerId, false);
 }
 
 function erp_refresh_bill_statuses(mysqli $conn): void {
@@ -455,9 +629,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
 
+        $customerId = 0;
         $conn->begin_transaction();
         try {
-            $stmt = $conn->prepare('SELECT bill_id, amount_due, amount_paid, due_date, status FROM erp_bills WHERE bill_id = ? FOR UPDATE');
+            $stmt = $conn->prepare('SELECT bill_id, customer_id, amount_due, amount_paid, due_date, status FROM erp_bills WHERE bill_id = ? FOR UPDATE');
             $stmt->bind_param('i', $billId);
             $stmt->execute();
             $billRows = db_fetch_all($stmt);
@@ -466,6 +641,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             $bill = $billRows[0];
+            $customerId = (int)$bill['customer_id'];
             $newAmountPaid = round(((float)$bill['amount_paid']) + $amountPaid, 2);
             $statusData = erp_bill_notification(erp_days_overdue((string)$bill['due_date']), $newAmountPaid);
             if ($newAmountPaid + 0.005 >= (float)$bill['amount_due']) {
@@ -488,52 +664,131 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             erp_redirect('error', 'Payment could not be saved: ' . $e->getMessage());
         }
 
-        // Redirect with receipt so the UI can show it
-        erp_redirect('ok', 'Payment saved and account updated.', ['receipt' => $receiptNo]);
+        $paymentMsg = 'Payment saved and account updated.';
+        if ($customerId > 0 && erp_customer_is_fully_paid($conn, $customerId)) {
+            $stmt = $conn->prepare('SELECT notice_id FROM erp_disconnection_notices WHERE customer_id = ? AND status = "DISCONNECTED" LIMIT 1');
+            $stmt->bind_param('i', $customerId);
+            $stmt->execute();
+            $noticeRows = db_fetch_all($stmt);
+            if ($noticeRows) {
+                $paymentMsg .= ' Account is fully paid — use Reconnect in Disconnection Notices to restore power.';
+            }
+        }
+
+        erp_redirect('ok', $paymentMsg, ['receipt' => $receiptNo]);
     }
 
-    if ($action === 'create_disconnection_notice') {
-        $customerId = post_int('customer_id');
-        $reason = post_str('reason', 255);
-
-        if ($customerId <= 0) {
-            erp_redirect('error', 'Select a customer to place under disconnection notice.');
-        }
-
-        $stmt = $conn->prepare('SELECT customer_id, full_name, registration_status FROM erp_customers WHERE customer_id = ?');
-        $stmt->bind_param('i', $customerId);
-        $stmt->execute();
-        $customerRows = db_fetch_all($stmt);
-        if (!$customerRows) {
-            erp_redirect('error', 'Customer not found.');
-        }
-
-        if (strtoupper((string)$customerRows[0]['registration_status']) !== 'APPROVED') {
-            erp_redirect('error', 'Only approved customers can receive a disconnection notice.');
-        }
-
-        $stmt = $conn->prepare('INSERT INTO erp_disconnection_notices (customer_id, reason, status) VALUES (?, ?, "PENDING")');
-        $stmt->bind_param('is', $customerId, $reason);
-        $stmt->execute();
-
-        erp_redirect('ok', 'Disconnection notice queued for the selected customer.');
-    }
-
-    if ($action === 'send_disconnection_notice') {
+    if ($action === 'approve_disconnection_notice') {
         $noticeId = post_int('notice_id');
         if ($noticeId <= 0) {
             erp_redirect('error', 'Invalid disconnection notice.');
         }
 
-        $stmt = $conn->prepare('UPDATE erp_disconnection_notices SET status = "SENT" WHERE notice_id = ? AND status = "PENDING"');
+        $stmt = $conn->prepare('UPDATE erp_disconnection_notices SET status = "APPROVED", approved_at = NOW() WHERE notice_id = ? AND status = "PENDING"');
         $stmt->bind_param('i', $noticeId);
         $stmt->execute();
 
         if ($stmt->affected_rows <= 0) {
-            erp_redirect('error', 'That notice is already sent or not found.');
+            erp_redirect('error', 'That notice is already approved or not found.');
         }
 
-        erp_redirect('ok', 'Disconnection notice marked as sent.');
+        erp_redirect('ok', 'Disconnection notice approved. Choose whether to cut power or keep the account connected.');
+    }
+
+    if ($action === 'execute_disconnection') {
+        $noticeId = post_int('notice_id');
+        if ($noticeId <= 0) {
+            erp_redirect('error', 'Invalid disconnection notice.');
+        }
+
+        $stmt = $conn->prepare('SELECT notice_id, customer_id, status FROM erp_disconnection_notices WHERE notice_id = ?');
+        $stmt->bind_param('i', $noticeId);
+        $stmt->execute();
+        $noticeRows = db_fetch_all($stmt);
+        $notice = $noticeRows[0] ?? null;
+        $noticeStatus = strtoupper((string)($notice['status'] ?? ''));
+        $customerId = (int)($notice['customer_id'] ?? 0);
+        $canDisconnect = $notice && (
+            $noticeStatus === 'APPROVED'
+            || (in_array($noticeStatus, ['DISCONNECTED', 'RECONNECTED'], true) && plc_customer_has_power_on($conn, $customerId))
+        );
+        if (!$canDisconnect) {
+            erp_redirect('error', 'Approve the notice first, or power is already off.');
+        }
+
+        $conn->begin_transaction();
+        try {
+            $switched = erp_disconnect_customer_power($conn, $customerId);
+            if ($noticeStatus === 'APPROVED' || $noticeStatus === 'RECONNECTED') {
+                $stmt = $conn->prepare('UPDATE erp_disconnection_notices SET status = "DISCONNECTED", resolved_at = NOW() WHERE notice_id = ?');
+                $stmt->bind_param('i', $noticeId);
+                $stmt->execute();
+            }
+            $conn->commit();
+        } catch (Throwable $e) {
+            $conn->rollback();
+            erp_redirect('error', 'Disconnection failed: ' . $e->getMessage());
+        }
+
+        erp_redirect('ok', 'Power disconnected for this customer (' . $switched . ' appliance(s) switched off).');
+    }
+
+    if ($action === 'dismiss_disconnection') {
+        $noticeId = post_int('notice_id');
+        if ($noticeId <= 0) {
+            erp_redirect('error', 'Invalid disconnection notice.');
+        }
+
+        $stmt = $conn->prepare('UPDATE erp_disconnection_notices SET status = "DISMISSED", resolved_at = NOW() WHERE notice_id = ? AND status = "APPROVED"');
+        $stmt->bind_param('i', $noticeId);
+        $stmt->execute();
+
+        if ($stmt->affected_rows <= 0) {
+            erp_redirect('error', 'Approve the notice first, or it was already resolved.');
+        }
+
+        erp_redirect('ok', 'Disconnection skipped. Power stays connected for this account.');
+    }
+
+    if ($action === 'execute_reconnection') {
+        $noticeId = post_int('notice_id');
+        if ($noticeId <= 0) {
+            erp_redirect('error', 'Invalid disconnection notice.');
+        }
+
+        $stmt = $conn->prepare('SELECT notice_id, customer_id, status FROM erp_disconnection_notices WHERE notice_id = ?');
+        $stmt->bind_param('i', $noticeId);
+        $stmt->execute();
+        $noticeRows = db_fetch_all($stmt);
+        $notice = $noticeRows[0] ?? null;
+        $noticeStatus = strtoupper((string)($notice['status'] ?? ''));
+        $customerId = (int)($notice['customer_id'] ?? 0);
+        if (!$notice || $noticeStatus !== 'DISCONNECTED') {
+            erp_redirect('error', 'Disconnect power first. Reconnect is only available after a manual disconnect.');
+        }
+        if (plc_customer_has_power_on($conn, $customerId)) {
+            erp_redirect('error', 'Power is already on. Use Disconnect if you need to turn it off.');
+        }
+        if (!erp_customer_is_fully_paid($conn, $customerId)) {
+            erp_redirect('error', 'Post the remaining balance before reconnecting power.');
+        }
+
+        $conn->begin_transaction();
+        try {
+            $switched = erp_reconnect_customer_power($conn, $customerId);
+            $stmt = $conn->prepare('UPDATE erp_disconnection_notices SET status = "RECONNECTED", resolved_at = NOW() WHERE notice_id = ? AND status = "DISCONNECTED"');
+            $stmt->bind_param('i', $noticeId);
+            $stmt->execute();
+            if ($stmt->affected_rows <= 0) {
+                throw new RuntimeException('Notice could not be marked reconnected.');
+            }
+            $conn->commit();
+        } catch (Throwable $e) {
+            $conn->rollback();
+            erp_redirect('error', 'Reconnection failed: ' . $e->getMessage());
+        }
+
+        erp_redirect('ok', 'Power reconnected for this customer (' . $switched . ' appliance(s) switched on).');
     }
 
     erp_redirect('error', 'Unknown ERP action.');
@@ -541,6 +796,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 erp_refresh_bill_statuses($conn);
+erp_auto_queue_disconnection_notices($conn);
+erp_sync_notice_power_states($conn);
 
 $customers = erp_query_all($conn, "SELECT c.customer_id, c.full_name, c.customer_type, c.contact_no, c.email, c.address, c.registration_status, c.created_at, c.approved_at, COALESCE(rm.room_count, 0) AS room_count, COALESCE(rm.rooms, '') AS rooms, COALESCE(bu.open_bills, 0) AS open_bills, COALESCE(bu.disconnection_bills, 0) AS disconnection_bills FROM erp_customers c LEFT JOIN (SELECT ra.customer_id, COUNT(*) AS room_count, GROUP_CONCAT(CONCAT(r.roomnoname, ' / ', r.bldgno) ORDER BY r.roomnoname SEPARATOR ', ') AS rooms FROM erp_room_assignments ra JOIN roomdeployment r ON r.room_id = ra.room_id WHERE ra.active = 1 GROUP BY ra.customer_id) rm ON rm.customer_id = c.customer_id LEFT JOIN (SELECT customer_id, COUNT(*) AS open_bills, SUM(CASE WHEN status = 'DISCONNECTED' THEN 1 ELSE 0 END) AS disconnection_bills FROM erp_bills WHERE status <> 'PAID' GROUP BY customer_id) bu ON bu.customer_id = c.customer_id ORDER BY c.created_at DESC");
 
@@ -548,7 +805,19 @@ $rooms = erp_query_all($conn, "SELECT r.room_id, r.roomnoname, r.bldgno, r.appli
 
 $bills = erp_query_all($conn, "SELECT b.*, c.full_name, c.customer_type, r.roomnoname, r.bldgno, DATEDIFF(CURDATE(), b.due_date) AS overdue_days FROM erp_bills b JOIN erp_customers c ON c.customer_id = b.customer_id JOIN roomdeployment r ON r.room_id = b.room_id ORDER BY b.created_at DESC");
 
-$manualDisconnectionNotices = erp_query_all($conn, "SELECT dn.notice_id, dn.customer_id, dn.reason, dn.status, dn.created_at, c.full_name, COALESCE(rm.rooms, '') AS rooms FROM erp_disconnection_notices dn JOIN erp_customers c ON c.customer_id = dn.customer_id LEFT JOIN (SELECT ra.customer_id, GROUP_CONCAT(CONCAT(r.roomnoname, ' / ', r.bldgno) ORDER BY r.roomnoname SEPARATOR ', ') AS rooms FROM erp_room_assignments ra JOIN roomdeployment r ON r.room_id = ra.room_id WHERE ra.active = 1 GROUP BY ra.customer_id) rm ON rm.customer_id = dn.customer_id ORDER BY dn.created_at DESC");
+$disconnectionNotices = erp_query_all($conn, "SELECT dn.notice_id, dn.customer_id, dn.reason, dn.status, dn.created_at, dn.approved_at, dn.resolved_at, c.full_name, COALESCE(rm.rooms, '') AS rooms, COALESCE(ov.max_overdue, 0) AS max_overdue, COALESCE(ov.open_amount, 0) AS open_amount, COALESCE(pw.power_on, 0) AS power_on FROM erp_disconnection_notices dn JOIN erp_customers c ON c.customer_id = dn.customer_id LEFT JOIN (SELECT ra.customer_id, GROUP_CONCAT(CONCAT(r.roomnoname, ' / ', r.bldgno) ORDER BY r.roomnoname SEPARATOR ', ') AS rooms FROM erp_room_assignments ra JOIN roomdeployment r ON r.room_id = ra.room_id WHERE ra.active = 1 GROUP BY ra.customer_id) rm ON rm.customer_id = dn.customer_id LEFT JOIN (SELECT customer_id, MAX(DATEDIFF(CURDATE(), due_date)) AS max_overdue, SUM(GREATEST(amount_due - amount_paid, 0)) AS open_amount FROM erp_bills WHERE status <> 'PAID' GROUP BY customer_id) ov ON ov.customer_id = dn.customer_id LEFT JOIN (SELECT ra.customer_id, MAX(CASE WHEN UPPER(pd.status) = 'ON' THEN 1 ELSE 0 END) AS power_on FROM erp_room_assignments ra JOIN PLCdeployment pd ON pd.room_id = ra.room_id WHERE ra.active = 1 GROUP BY ra.customer_id) pw ON pw.customer_id = dn.customer_id ORDER BY FIELD(dn.status, 'PENDING', 'APPROVED', 'DISCONNECTED', 'DISMISSED', 'RECONNECTED'), dn.created_at DESC");
+
+$pendingDisconnectionNotices = array_values(array_filter($disconnectionNotices, static function (array $row): bool {
+    return strtoupper((string)$row['status']) === 'PENDING';
+}));
+
+$approvedDisconnectionNotices = array_values(array_filter($disconnectionNotices, static function (array $row): bool {
+    return strtoupper((string)$row['status']) === 'APPROVED';
+}));
+
+$reconnectDisconnectionNotices = array_values(array_filter($disconnectionNotices, static function (array $row): bool {
+    return erp_notice_can_reconnect($row);
+}));
 
 $payments = erp_query_all($conn, "SELECT p.payment_id, p.bill_id, p.amount_paid, p.cashier_name, p.receipt_no, p.remarks, p.paid_at, b.billing_period, b.amount_due, b.amount_paid AS bill_amount_paid, b.status, c.full_name, r.roomnoname, r.bldgno FROM erp_payments p JOIN erp_bills b ON b.bill_id = p.bill_id JOIN erp_customers c ON c.customer_id = b.customer_id JOIN roomdeployment r ON r.room_id = b.room_id ORDER BY p.paid_at DESC, p.payment_id DESC");
 
@@ -827,6 +1096,8 @@ $availableCustomers = array_values(array_filter($approvedCustomers, static funct
             font-weight: 700;
             text-decoration: none;
         }
+        .small-btn.danger { background: rgba(162, 61, 47, 0.12); color: var(--danger); border-color: rgba(162, 61, 47, 0.25); }
+        .small-btn.safe { background: rgba(47, 125, 70, 0.12); color: var(--success); border-color: rgba(47, 125, 70, 0.25); }
         .row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
         .divider { height: 1px; background: var(--line); margin: 12px 0; }
         .report-grid { margin-top: 14px; display: grid; grid-template-columns: 1fr; gap: 14px; }
@@ -1083,54 +1354,28 @@ $availableCustomers = array_values(array_filter($approvedCustomers, static funct
         </article>
 
         <article class="card" id="disconnection-notice-manager">
-                <h2>Disconnection Notice Manager <span class="badge red">Manual</span></h2>
-                <p class="subtle compact">Pick an approved customer with an active room and queue a disconnection notice.</p>
-                <form method="post" autocomplete="off">
-                    <input type="hidden" name="action" value="create_disconnection_notice">
-                    <div class="form-grid">
-                        <div class="full">
-                            <label>Customer</label>
-                            <select name="customer_id" required>
-                                <option value="">Select customer</option>
-                                <?php foreach ($customers as $customer): ?>
-                                    <?php if (strtoupper((string)$customer['registration_status']) === 'APPROVED' && (int)$customer['room_count'] > 0): ?>
-                                        <option value="<?= (int)$customer['customer_id'] ?>"><?= erp_h($customer['full_name']) ?> | <?= erp_h($customer['rooms']) ?></option>
-                                    <?php endif; ?>
-                                <?php endforeach; ?>
-                            </select>
-                        </div>
-                        <div class="full"><label>Notice Note</label><input name="reason" maxlength="255" placeholder="Optional reason, e.g. final warning before cutoff"></div>
-                    </div>
-                    <div class="form-actions"><button class="button" type="submit">Queue Disconnection Notice</button></div>
-                </form>
-                <div class="table-wrap scroll-box" style="margin-top:12px;">
+                <h2>Disconnection Notice Manager <span class="badge yellow">Automatic</span> <span class="badge red"><?= count($pendingDisconnectionNotices) ?> pending</span> <span class="badge green"><?= count($reconnectDisconnectionNotices) ?> ready to reconnect</span></h2>
+                <p class="subtle compact">Overdue accounts are queued automatically. You approve the notice, then manually disconnect or keep connected. Payment does not restore power — click Reconnect only when you are ready.</p>
+                <div class="table-wrap scroll-box">
                     <table>
                         <thead>
-                            <tr><th>Customer</th><th>Room</th><th>Status</th><th>Reason</th><th>Queued</th><th>Action</th></tr>
+                            <tr><th>Customer</th><th>Room</th><th>Status</th><th>Overdue</th><th>Reason</th><th>Queued</th><th>Actions</th></tr>
                         </thead>
                         <tbody>
-                        <?php foreach ($manualDisconnectionNotices as $notice): ?>
+                        <?php foreach ($disconnectionNotices as $notice): ?>
+                            <?php $statusBadge = erp_notice_status_badge($notice); ?>
                             <tr>
                                 <td><?= erp_h($notice['full_name']) ?></td>
                                 <td><?= erp_h($notice['rooms'] ?: 'No active room') ?></td>
-                                <td><span class="badge red"><?= erp_h($notice['status']) ?></span></td>
+                                <td><span class="badge <?= erp_h($statusBadge['class']) ?>"><?= erp_h($statusBadge['label']) ?></span></td>
+                                <td><?= (int)$notice['max_overdue'] > 0 ? '<span class="badge red">' . (int)$notice['max_overdue'] . ' days</span>' : '<span class="badge green">Paid</span>' ?></td>
                                 <td><?= erp_h($notice['reason'] ?: 'No reason provided') ?></td>
                                 <td><?= erp_h($notice['created_at']) ?></td>
-                                <td>
-                                    <?php if (strtoupper((string)$notice['status']) === 'PENDING'): ?>
-                                        <form method="post" onsubmit="return confirm('Mark this disconnection notice as sent?');">
-                                            <input type="hidden" name="action" value="send_disconnection_notice">
-                                            <input type="hidden" name="notice_id" value="<?= (int)$notice['notice_id'] ?>">
-                                            <button class="small-btn" type="submit">Send</button>
-                                        </form>
-                                    <?php else: ?>
-                                        <span class="badge gray">Sent</span>
-                                    <?php endif; ?>
-                                </td>
+                                <td><?= erp_disconnection_notice_actions($notice) ?></td>
                             </tr>
                         <?php endforeach; ?>
-                        <?php if (!$manualDisconnectionNotices): ?>
-                            <tr><td colspan="6" class="subtle">No manual disconnection notices queued yet.</td></tr>
+                        <?php if (!$disconnectionNotices): ?>
+                            <tr><td colspan="7" class="subtle">No disconnection notices yet. They appear here when a bill reaches the 60-day disconnection stage.</td></tr>
                         <?php endif; ?>
                         </tbody>
                     </table>
@@ -1258,25 +1503,27 @@ $availableCustomers = array_values(array_filter($approvedCustomers, static funct
         </article>
 
         <article class="card" id="disconnection-notices">
-            <h2>Disconnection Notices <span class="badge red"><?= count($disconnectionBills) ?></span></h2>
-            <p class="subtle compact">These are the urgent accounts that need action now.</p>
+            <h2>Disconnection Notices <span class="badge red"><?= count($pendingDisconnectionNotices) ?> pending</span> <span class="badge yellow"><?= count($approvedDisconnectionNotices) ?> awaiting action</span> <span class="badge green"><?= count($reconnectDisconnectionNotices) ?> ready to reconnect</span></h2>
+            <p class="subtle compact">Urgent accounts at the 60-day stage. Disconnect and reconnect are manual only — paying the bill does not turn power back on.</p>
             <div class="table-wrap scroll-box">
                 <table>
                     <thead>
-                        <tr><th>Customer</th><th>Room</th><th>Bill</th><th>Status</th><th>Overdue</th></tr>
+                        <tr><th>Customer</th><th>Room</th><th>Balance</th><th>Notice</th><th>Overdue</th><th>Actions</th></tr>
                     </thead>
                     <tbody>
-                    <?php foreach ($disconnectionBills as $bill): ?>
+                    <?php foreach ($disconnectionNotices as $notice): ?>
+                        <?php $statusBadge = erp_notice_status_badge($notice); ?>
                         <tr>
-                            <td><?= erp_h($bill['full_name']) ?></td>
-                            <td><?= erp_h($bill['roomnoname']) ?> / <?= erp_h($bill['bldgno']) ?></td>
-                            <td><?= number_format((float)$bill['amount_due'], 2) ?></td>
-                            <td><span class="badge red"><?= erp_h($bill['status']) ?></span></td>
-                            <td><span class="badge red"><?= (int)$bill['overdue_days'] ?> days</span></td>
+                            <td><?= erp_h($notice['full_name']) ?></td>
+                            <td><?= erp_h($notice['rooms'] ?: 'No active room') ?></td>
+                            <td><?= (float)$notice['open_amount'] > 0.005 ? number_format((float)$notice['open_amount'], 2) : '<span class="badge green">Paid</span>' ?></td>
+                            <td><span class="badge <?= erp_h($statusBadge['class']) ?>"><?= erp_h($statusBadge['label']) ?></span></td>
+                            <td><?= (int)$notice['max_overdue'] > 0 ? '<span class="badge red">' . (int)$notice['max_overdue'] . ' days</span>' : '<span class="badge green">Current</span>' ?></td>
+                            <td><?= erp_disconnection_notice_actions($notice) ?></td>
                         </tr>
                     <?php endforeach; ?>
-                    <?php if (!$disconnectionBills): ?>
-                        <tr><td colspan="5" class="subtle">No disconnection notices yet.</td></tr>
+                    <?php if (!$disconnectionNotices): ?>
+                        <tr><td colspan="6" class="subtle">No disconnection notices yet. They appear when a bill reaches the 60-day disconnection stage.</td></tr>
                     <?php endif; ?>
                     </tbody>
                 </table>

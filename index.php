@@ -970,12 +970,9 @@ function bindAppMenu(){const onBtn=document.getElementById('appMenuOn');const of
         if(!did)return;
         const res=await postForm('save_dragdrop.php',{action:'set_appliance_status',deployment_id:did,status});
         if(!res.ok){alert(res.error||'Failed');return;}
-        const nextStatus=normalizeApplianceStatus(status);
+        const nextStatus=normalizeApplianceStatus(res.status||status);
         appMenuTarget.dataset.status=nextStatus;
         applyApplianceVisualState(appMenuTarget);
-        const ip=String(appMenuTarget.dataset.ipaddress||'').trim();
-        const appid=String(appMenuTarget.dataset.applianceId||'').trim();
-        if(ip&&appid){switchz(ip,appid,nextStatus)}
     }
   
     onBtn.addEventListener('click',e=>{e.preventDefault();setStatus('ON')})
@@ -1038,6 +1035,22 @@ function ipStateNameKey(ip){return 'ipStateName:'+String(ip||'')}
 function readIpState(ip){const raw=localStorage.getItem(ipStateKey(ip));return raw===null?null:raw}
 function writeIpState(ip,st,name){localStorage.setItem(ipStateKey(ip),String(st));if(name!==undefined)localStorage.setItem(ipStateNameKey(ip),String(name||''))}
 
+async function pollDeploymentStatuses(){
+    const ws=activeWorkspaceEl();
+    if(!ws||!activePlcIp)return;
+    const res=await postForm('save_dragdrop.php',{action:'list_appliance_statuses',plc_ip:activePlcIp});
+    if(!res||!res.ok||!res.statuses)return;
+    ws.querySelectorAll('.appliance[data-deployment-id]').forEach(el=>{
+        const id=String(el.dataset.deploymentId||'');
+        const next=res.statuses[id];
+        if(!next)return;
+        const normalized=normalizeApplianceStatus(next);
+        if(normalizeApplianceStatus(el.dataset.status)===normalized)return;
+        el.dataset.status=normalized;
+        applyApplianceVisualState(el);
+    });
+}
+
 async function pollApplianceIpStatus(){
     const ws=activeWorkspaceEl();
     if(!ws)return;
@@ -1079,7 +1092,7 @@ bindAppMenu();
 bindDeletes();
 bindSelection();
 initActivePlc();
-setInterval(()=>pollApplianceIpStatus().catch(()=>{}), 4000);
+setInterval(()=>{pollDeploymentStatuses().catch(()=>{});pollApplianceIpStatus().catch(()=>{});}, 3000);
 window.addEventListener('resize',()=>drawLines());
 
 // Add appliance modal helpers
